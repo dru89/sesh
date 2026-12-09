@@ -1249,3 +1249,61 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+// writeShortSandboxCoworkSession writes a session in the newer layout: the
+// sandbox is a short-ID directory beside the metadata, named only by the
+// metadata's cwd (<sandbox>/outputs), with no local_<uuid>/ directory.
+func writeShortSandboxCoworkSession(t *testing.T, cwd func(sessionsRoot string) string) (baseDir, sessionID string) {
+	t.Helper()
+	baseDir = t.TempDir()
+	sessionID = "local_2233818f-c743-47b7-acf6-399c05752851"
+	cliSessionID := "9f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+	sessionsRoot := filepath.Join(baseDir, "local-agent-mode-sessions", "uuid-a", "uuid-b")
+	projectDir := filepath.Join(sessionsRoot, "2233818f", ".claude", "projects", "session")
+	if err := os.MkdirAll(projectDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	metaBytes, err := json.Marshal(map[string]any{
+		"sessionId":      sessionID,
+		"cliSessionId":   cliSessionID,
+		"title":          "Short sandbox session",
+		"cwd":            cwd(sessionsRoot),
+		"createdAt":      now,
+		"lastActivityAt": now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionsRoot, sessionID+".json"), metaBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	transcript := `{"type":"user","message":{"role":"user","content":"where is the page?"},"uuid":"u1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Teal Walrus Short Sandbox"}]},"uuid":"a1"}
+`
+	if err := os.WriteFile(filepath.Join(projectDir, cliSessionID+".jsonl"), []byte(transcript), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return baseDir, sessionID
+}
+
+func TestClaudeCoworkSessionTextShortSandbox(t *testing.T) {
+	baseDir, sessionID := writeShortSandboxCoworkSession(t, func(root string) string {
+		return filepath.Join(root, "2233818f", "outputs")
+	})
+	text := (&ClaudeCowork{baseDir: baseDir}).SessionText(context.Background(), sessionID)
+	if !strings.Contains(text, "Teal Walrus Short Sandbox") {
+		t.Errorf("SessionText should read the short-ID sandbox named by cwd, got %q", text)
+	}
+}
+
+func TestClaudeCoworkIgnoresCwdOutsideSessionDir(t *testing.T) {
+	// A VM session records a VM path as its cwd; it must not be followed.
+	baseDir, sessionID := writeShortSandboxCoworkSession(t, func(string) string {
+		return "/sessions/lucid-wizardly-hawking"
+	})
+	text := (&ClaudeCowork{baseDir: baseDir}).SessionText(context.Background(), sessionID)
+	if text != "" {
+		t.Errorf("SessionText followed a cwd outside the session directory: %q", text)
+	}
+}

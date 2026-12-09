@@ -66,12 +66,13 @@ func NewClaudeCowork(opts ...ClaudeCoworkOption) *ClaudeCowork {
 
 func (c *ClaudeCowork) Name() string { return "claude-cowork" }
 
-// claudeCoworkMetadata is the shape of a local_<uuid>.json session metadata file.
-type claudeCoworkMetadata struct {
+// coworkSessionMetadata is the shape of a local_<uuid>.json session metadata file.
+type coworkSessionMetadata struct {
 	SessionID           string   `json:"sessionId"`
 	CLISessionID        string   `json:"cliSessionId"`
 	Title               string   `json:"title"`
 	UserSelectedFolders []string `json:"userSelectedFolders"`
+	Cwd                 string   `json:"cwd"`
 	CreatedAt           int64    `json:"createdAt"`
 	LastActivityAt      int64    `json:"lastActivityAt"`
 	LastFocusedAt       int64    `json:"lastFocusedAt"`
@@ -80,6 +81,15 @@ type claudeCoworkMetadata struct {
 	SessionType         string   `json:"sessionType"`
 	Model               string   `json:"model"`
 	IsArchived          bool     `json:"isArchived"`
+}
+
+// coworkSession is a listed session plus the fields from its metadata that
+// listing needs beyond Session: scheduled-run grouping and transcript lookup.
+type coworkSession struct {
+	Session
+	scheduledTaskID string // empty if not a scheduled run
+	cliSessionID    string // names the authoritative transcript
+	sandboxDir      string // holds .claude/projects transcripts and audit.jsonl
 }
 
 // ListSessions walks <baseDir>/local-agent-mode-sessions/<uuid>/<uuid>/local_<uuid>.json
@@ -102,14 +112,8 @@ func (c *ClaudeCowork) ListSessions(ctx context.Context) ([]Session, error) {
 
 	// Each metadata file is large (embedded system prompt, MCP config, etc.),
 	// so parse them concurrently rather than one at a time.
-	type parsed struct {
-		session Session
-		schedID string
-		cliID   string
-		path    string
-		ok      bool
-	}
-	results := make([]parsed, len(matches))
+	results := make([]coworkSession, len(matches))
+	oks := make([]bool, len(matches))
 	var pwg sync.WaitGroup
 	psem := make(chan struct{}, runtime.NumCPU())
 	for i, path := range matches {
@@ -118,32 +122,27 @@ func (c *ClaudeCowork) ListSessions(ctx context.Context) ([]Session, error) {
 		go func(i int, path string) {
 			defer pwg.Done()
 			defer func() { <-psem }()
-			s, sched, cli, ok := c.parseMetadata(path)
-			results[i] = parsed{s, sched, cli, path, ok}
+			results[i], oks[i] = c.parseMetadata(path)
 		}(i, path)
 	}
 	pwg.Wait()
 
+	var listed []coworkSession
 	var sessions []Session
-	var schedIDs []string
-	var cliIDs []string
-	var paths []string
-	for _, r := range results {
-		if !r.ok {
+	for i, r := range results {
+		if !oks[i] {
 			continue
 		}
-		sessions = append(sessions, r.session)
-		schedIDs = append(schedIDs, r.schedID)
-		cliIDs = append(cliIDs, r.cliID)
-		paths = append(paths, r.path)
+		listed = append(listed, r)
+		sessions = append(sessions, r.Session)
 	}
 
 	if c.collapseScheduled {
 		// Group by scheduled task; keep any run the user actually engaged with
 		// (a human turn beyond the trigger), collapse the pure-automation rest.
-		keep := c.classifyRuns(sessions, schedIDs, paths, cliIDs)
+		keep := c.classifyRuns(listed)
 		sessions = collapseGroups(sessions,
-			func(i int) string { return schedIDs[i] },
+			func(i int) string { return listed[i].scheduledTaskID },
 			func(i int) bool { return keep[i] },
 		)
 	}
@@ -167,21 +166,21 @@ func (c *ClaudeCowork) ListSessions(ctx context.Context) ([]Session, error) {
 // pass (which already reads each transcript) and stored alongside the summary,
 // so collapse reuses the standard cache instead of re-reading. Tracked as
 // follow-up; this ships the correct behavior first, the caching second.
-func (c *ClaudeCowork) classifyRuns(sessions []Session, schedIDs, paths, cliIDs []string) []bool {
-	keep := make([]bool, len(sessions))
+func (c *ClaudeCowork) classifyRuns(runs []coworkSession) []bool {
+	keep := make([]bool, len(runs))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, runtime.NumCPU())
-	for i := range sessions {
-		if schedIDs[i] == "" {
+	for i, r := range runs {
+		if r.scheduledTaskID == "" {
 			continue // ungrouped: keep flag is unused
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(i int) {
+		go func(i int, r coworkSession) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			keep[i] = humanTurns(paths[i], cliIDs[i]) >= 1
-		}(i)
+			keep[i] = humanTurns(r.sandboxDir, r.cliSessionID) >= 1
+		}(i, r)
 	}
 	wg.Wait()
 	return keep
@@ -246,12 +245,11 @@ func groupRepresentative(sessions []Session, idxs []int) Session {
 // humanTurns counts the user prompts in a session's transcript that aren't the
 // scheduled-task trigger or a system-injected message — i.e. turns where a
 // person actually typed something. Returns 0 when the transcript is missing or
-// unreadable, so an un-inspectable run is treated as routine. metaPath locates
-// the sibling sandbox; cliID (already parsed by parseMetadata) names the
-// transcript, so this avoids re-reading the large metadata file.
-func humanTurns(metaPath, cliID string) int {
-	sandbox := strings.TrimSuffix(metaPath, ".json")
-	projects := filepath.Join(sandbox, ".claude", "projects")
+// unreadable, so an un-inspectable run is treated as routine. sandboxDir and
+// cliID (both resolved by parseMetadata) locate the transcript, so this avoids
+// re-reading the large metadata file.
+func humanTurns(sandboxDir, cliID string) int {
+	projects := filepath.Join(sandboxDir, ".claude", "projects")
 
 	// cliID (from the already-parsed metadata) names the authoritative
 	// transcript; fall back to any nested transcript if it's missing.
@@ -343,30 +341,30 @@ func userText(content json.RawMessage) string {
 }
 
 // parseMetadata reads and validates a single metadata file, returning the
-// session, its scheduled-task ID (empty if not a scheduled run), and ok=false
-// for malformed or incomplete records.
-func (c *ClaudeCowork) parseMetadata(path string) (Session, string, string, bool) {
+// session with its metadata fields, and ok=false for malformed or incomplete
+// records.
+func (c *ClaudeCowork) parseMetadata(path string) (coworkSession, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return Session{}, "", "", false
+		return coworkSession{}, false
 	}
 
 	// The desktop app writes this directory live, so a file caught mid-write
 	// parses as invalid; skip it silently, as the other providers do for
 	// malformed records.
-	var meta claudeCoworkMetadata
+	var meta coworkSessionMetadata
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return Session{}, "", "", false
+		return coworkSession{}, false
 	}
 
 	if meta.SessionID == "" {
-		return Session{}, "", "", false
+		return coworkSession{}, false
 	}
 
 	// Archived sessions are hidden in the app; exclude them like the OpenCode
 	// provider excludes its archived sessions.
 	if meta.IsArchived {
-		return Session{}, "", "", false
+		return coworkSession{}, false
 	}
 
 	title := meta.Title
@@ -409,7 +407,7 @@ func (c *ClaudeCowork) parseMetadata(path string) (Session, string, string, bool
 		meta.Model,
 	}
 
-	return Session{
+	session := Session{
 		Agent:      "claude-cowork",
 		ID:         meta.SessionID,
 		Title:      title,
@@ -420,7 +418,34 @@ func (c *ClaudeCowork) parseMetadata(path string) (Session, string, string, bool
 		// The app's own titles are good display names; titles derived from
 		// the initial message still benefit from LLM summarization.
 		CuratedTitle: meta.Title != "",
-	}, meta.ScheduledTaskID, meta.CLISessionID, true
+	}
+	return coworkSession{
+		Session:         session,
+		scheduledTaskID: meta.ScheduledTaskID,
+		cliSessionID:    meta.CLISessionID,
+		sandboxDir:      resolveSandboxDir(path, meta.Cwd),
+	}, true
+}
+
+// resolveSandboxDir returns the directory holding a session's .claude/projects
+// transcripts and audit.jsonl. Older sessions keep it beside the metadata as
+// local_<uuid>/; newer ones use a short-ID directory, which the metadata's cwd
+// (<sandbox>/outputs) names. The cwd is trusted only when it points back into
+// the metadata's own directory: sessions run in the VM record a VM path.
+func resolveSandboxDir(metaPath, cwd string) string {
+	legacy := strings.TrimSuffix(metaPath, ".json")
+	if info, err := os.Stat(legacy); err == nil && info.IsDir() {
+		return legacy
+	}
+	if cwd != "" {
+		dir := filepath.Dir(cwd)
+		if filepath.Dir(dir) == filepath.Dir(metaPath) {
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				return dir
+			}
+		}
+	}
+	return legacy
 }
 
 // firstLine returns the first non-empty line of s, truncated to max
@@ -480,18 +505,19 @@ func (c *ClaudeCowork) SessionText(ctx context.Context, sessionID string) string
 	if !ok {
 		return ""
 	}
-	sandbox := strings.TrimSuffix(metaPath, ".json")
-	projects := filepath.Join(sandbox, ".claude", "projects")
+	var meta coworkSessionMetadata
+	if data, err := os.ReadFile(metaPath); err == nil {
+		_ = json.Unmarshal(data, &meta)
+	}
+	sandboxDir := resolveSandboxDir(metaPath, meta.Cwd)
+	projects := filepath.Join(sandboxDir, ".claude", "projects")
 
 	// Preferred: the transcript whose filename matches cliSessionId.
-	if data, err := os.ReadFile(metaPath); err == nil {
-		var meta claudeCoworkMetadata
-		if json.Unmarshal(data, &meta) == nil && meta.CLISessionID != "" {
-			preferred, _ := filepath.Glob(filepath.Join(projects, "*", meta.CLISessionID+".jsonl"))
-			for _, path := range preferred {
-				if text := extractConversationText(path); text != "" {
-					return text
-				}
+	if meta.CLISessionID != "" {
+		preferred, _ := filepath.Glob(filepath.Join(projects, "*", meta.CLISessionID+".jsonl"))
+		for _, path := range preferred {
+			if text := extractConversationText(path); text != "" {
+				return text
 			}
 		}
 	}
@@ -503,7 +529,7 @@ func (c *ClaudeCowork) SessionText(ctx context.Context, sessionID string) string
 			return text
 		}
 	}
-	return extractConversationText(filepath.Join(sandbox, "audit.jsonl"))
+	return extractConversationText(filepath.Join(sandboxDir, "audit.jsonl"))
 }
 
 var _ Provider = (*ClaudeCowork)(nil)
