@@ -83,6 +83,16 @@ type coworkSessionMetadata struct {
 	IsArchived          bool     `json:"isArchived"`
 }
 
+// coworkArtifact is one entry of artifacts.json, which sits beside the
+// session metadata files and lists the artifacts those sessions made.
+type coworkArtifact struct {
+	ID                      string `json:"id"`
+	Name                    string `json:"name"`
+	Description             string `json:"description"`
+	CreatedBySessionID      string `json:"createdBySessionId"`
+	LastModifiedBySessionID string `json:"lastModifiedBySessionId"`
+}
+
 // coworkSession is a listed session plus the fields from its metadata that
 // listing needs beyond Session: scheduled-run grouping and transcript lookup.
 type coworkSession struct {
@@ -127,11 +137,27 @@ func (c *ClaudeCowork) ListSessions(ctx context.Context) ([]Session, error) {
 	}
 	pwg.Wait()
 
+	// An artifact belongs to the sessions that created and last changed it, so
+	// its name and description make those sessions findable by search.
+	owned := make(map[string][]coworkArtifact)
+	artifactFiles, _ := filepath.Glob(filepath.Join(root, "*", "*", "artifacts.json"))
+	for _, f := range artifactFiles {
+		for _, a := range readArtifacts(filepath.Dir(f)) {
+			owned[a.CreatedBySessionID] = append(owned[a.CreatedBySessionID], a)
+			if a.LastModifiedBySessionID != a.CreatedBySessionID {
+				owned[a.LastModifiedBySessionID] = append(owned[a.LastModifiedBySessionID], a)
+			}
+		}
+	}
+
 	var listed []coworkSession
 	var sessions []Session
 	for i, r := range results {
 		if !oks[i] {
 			continue
+		}
+		for _, a := range owned[r.ID] {
+			r.SearchText += " " + a.Name + " " + a.Description
 		}
 		listed = append(listed, r)
 		sessions = append(sessions, r.Session)
@@ -495,11 +521,8 @@ func (c *ClaudeCowork) metadataPath(sessionID string) (string, bool) {
 	return matches[0], true
 }
 
-// SessionText returns the conversation text for a session. It prefers the
-// transcript named after the session's cliSessionId (the authoritative one,
-// since a sandbox can hold several transcripts), then any other nested Claude
-// Code transcript, then audit.jsonl — all the same JSONL shape, parsed by the
-// shared extractConversationText helper.
+// SessionText returns the conversation text for a session, followed by the
+// artifacts it created, last updated or used.
 func (c *ClaudeCowork) SessionText(ctx context.Context, sessionID string) string {
 	metaPath, ok := c.metadataPath(sessionID)
 	if !ok {
@@ -510,26 +533,116 @@ func (c *ClaudeCowork) SessionText(ctx context.Context, sessionID string) string
 		_ = json.Unmarshal(data, &meta)
 	}
 	sandboxDir := resolveSandboxDir(metaPath, meta.Cwd)
-	projects := filepath.Join(sandboxDir, ".claude", "projects")
+	text, transcript := coworkConversation(sandboxDir, meta.CLISessionID)
+	artifacts := readArtifacts(filepath.Dir(metaPath))
+	return text + artifactSection(sessionID, artifacts, transcript)
+}
 
-	// Preferred: the transcript whose filename matches cliSessionId.
-	if meta.CLISessionID != "" {
-		preferred, _ := filepath.Glob(filepath.Join(projects, "*", meta.CLISessionID+".jsonl"))
-		for _, path := range preferred {
-			if text := extractConversationText(path); text != "" {
-				return text
+// coworkConversation returns a session's conversation text and the file it
+// came from. It prefers the transcript named after the session's cliSessionId
+// (the authoritative one, since a sandbox can hold several transcripts), then
+// any other nested Claude Code transcript, then audit.jsonl: all the same
+// JSONL shape, parsed by the shared extractConversationText helper.
+func coworkConversation(sandboxDir, cliID string) (text, path string) {
+	projects := filepath.Join(sandboxDir, ".claude", "projects")
+	var candidates []string
+	if cliID != "" {
+		candidates, _ = filepath.Glob(filepath.Join(projects, "*", cliID+".jsonl"))
+	}
+	nested, _ := filepath.Glob(filepath.Join(projects, "*", "*.jsonl"))
+	candidates = append(candidates, nested...)
+	for _, p := range candidates {
+		if t := extractConversationText(p); t != "" {
+			return t, p
+		}
+	}
+	p := filepath.Join(sandboxDir, "audit.jsonl")
+	return extractConversationText(p), p
+}
+
+// readArtifacts returns the artifacts listed in dir's artifacts.json, or nil
+// when the file is missing or malformed.
+func readArtifacts(dir string) []coworkArtifact {
+	data, err := os.ReadFile(filepath.Join(dir, "artifacts.json"))
+	if err != nil {
+		return nil
+	}
+	var artifacts []coworkArtifact
+	if json.Unmarshal(data, &artifacts) != nil {
+		return nil
+	}
+	return artifacts
+}
+
+// artifactSection lists the artifacts tied to a session: those it created or
+// last updated, per artifacts.json, and those its transcript used through a
+// Cowork artifact tool. Returns "" when the session has none.
+func artifactSection(sessionID string, artifacts []coworkArtifact, transcript string) string {
+	var used map[string]bool
+	var lines []string
+	for _, a := range artifacts {
+		var role string
+		switch sessionID {
+		case a.CreatedBySessionID:
+			role = "Created"
+		case a.LastModifiedBySessionID:
+			role = "Updated"
+		default:
+			if used == nil {
+				used = artifactToolIDs(transcript)
+			}
+			if !used[a.ID] {
+				continue
+			}
+			role = "Used"
+		}
+		line := fmt.Sprintf("- %s artifact %q", role, a.Name)
+		if a.Description != "" {
+			line += ": " + a.Description
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n\nArtifacts:\n" + strings.Join(lines, "\n")
+}
+
+// artifactToolIDs returns the IDs of the artifacts a transcript passed to a
+// Cowork artifact tool (mcp__cowork__create_artifact, update_artifact and so
+// on).
+func artifactToolIDs(path string) map[string]bool {
+	ids := make(map[string]bool)
+	for line := range jsonlLines(path) {
+		if !bytes.Contains(line, []byte(`"mcp__cowork__`)) {
+			continue
+		}
+		var e struct {
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &e) != nil {
+			continue
+		}
+		var blocks []struct {
+			Type  string `json:"type"`
+			Name  string `json:"name"`
+			Input struct {
+				ID string `json:"id"`
+			} `json:"input"`
+		}
+		if json.Unmarshal(e.Message.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "tool_use" && strings.HasPrefix(b.Name, "mcp__cowork__") &&
+				strings.HasSuffix(b.Name, "_artifact") && b.Input.ID != "" {
+				ids[b.Input.ID] = true
 			}
 		}
 	}
-
-	// Fallback: any nested transcript, then audit.jsonl.
-	matches, _ := filepath.Glob(filepath.Join(projects, "*", "*.jsonl"))
-	for _, path := range matches {
-		if text := extractConversationText(path); text != "" {
-			return text
-		}
-	}
-	return extractConversationText(filepath.Join(sandboxDir, "audit.jsonl"))
+	return ids
 }
 
 var _ Provider = (*ClaudeCowork)(nil)

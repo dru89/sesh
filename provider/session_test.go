@@ -1307,3 +1307,71 @@ func TestClaudeCoworkIgnoresCwdOutsideSessionDir(t *testing.T) {
 		t.Errorf("SessionText followed a cwd outside the session directory: %q", text)
 	}
 }
+
+// setupCoworkArtifacts writes three sessions that share one artifact: maker
+// created it, editor last updated it, and viewer passed it to a Cowork artifact
+// tool. bystander never touched it. Returns the base dir.
+func setupCoworkArtifacts(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	sessionsRoot := filepath.Join(dir, "local-agent-mode-sessions", "uuid-a", "uuid-b")
+	if err := os.MkdirAll(sessionsRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	toolUse := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"mcp__cowork__update_artifact","input":{"id":"team-roster"}}]}}`
+	for i, id := range []string{"local_maker", "local_editor", "local_viewer", "local_bystander"} {
+		writeCoworkScheduledMeta(t, sessionsRoot, id, "", now-int64(i))
+		proj := filepath.Join(sessionsRoot, id, ".claude", "projects", "proj")
+		if err := os.MkdirAll(proj, 0755); err != nil {
+			t.Fatal(err)
+		}
+		lines := `{"type":"user","message":{"role":"user","content":"hello from ` + id + `"}}` + "\n"
+		if id == "local_viewer" {
+			lines += toolUse + "\n"
+		}
+		if err := os.WriteFile(filepath.Join(proj, "transcript.jsonl"), []byte(lines), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	artifacts := `[{"id":"team-roster","name":"Team Roster","description":"Plum Heron directory",` +
+		`"createdBySessionId":"local_maker","lastModifiedBySessionId":"local_editor"}]`
+	if err := os.WriteFile(filepath.Join(sessionsRoot, "artifacts.json"), []byte(artifacts), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestClaudeCoworkSessionTextListsArtifacts(t *testing.T) {
+	c := &ClaudeCowork{baseDir: setupCoworkArtifacts(t)}
+	tests := []struct {
+		sessionID string
+		want      string
+	}{
+		{"local_maker", `- Created artifact "Team Roster": Plum Heron directory`},
+		{"local_editor", `- Updated artifact "Team Roster": Plum Heron directory`},
+		{"local_viewer", `- Used artifact "Team Roster": Plum Heron directory`},
+	}
+	for _, tt := range tests {
+		text := c.SessionText(context.Background(), tt.sessionID)
+		if !strings.Contains(text, "hello from "+tt.sessionID) || !strings.Contains(text, tt.want) {
+			t.Errorf("SessionText(%s) = %q, want conversation plus %q", tt.sessionID, text, tt.want)
+		}
+	}
+	if text := c.SessionText(context.Background(), "local_bystander"); strings.Contains(text, "Artifacts:") {
+		t.Errorf("SessionText(local_bystander) should list no artifacts, got %q", text)
+	}
+}
+
+func TestClaudeCoworkSearchTextIncludesOwnedArtifacts(t *testing.T) {
+	sessions, err := (&ClaudeCowork{baseDir: setupCoworkArtifacts(t)}).ListSessions(context.Background())
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	for _, s := range sessions {
+		owns := s.ID == "local_maker" || s.ID == "local_editor"
+		if got := strings.Contains(s.SearchText, "Plum Heron directory"); got != owns {
+			t.Errorf("%s: SearchText contains artifact = %v, want %v", s.ID, got, owns)
+		}
+	}
+}
