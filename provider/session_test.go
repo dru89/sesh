@@ -1375,3 +1375,19 @@ func TestClaudeCoworkSearchTextIncludesOwnedArtifacts(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeCoworkArtifactCacheSeesChanges(t *testing.T) {
+	dir := setupCoworkArtifacts(t)
+	c := &ClaudeCowork{baseDir: dir}
+	if text := c.SessionText(context.Background(), "local_maker"); !strings.Contains(text, `"Team Roster"`) {
+		t.Fatalf("first read should list the artifact, got %q", text)
+	}
+	renamed := `[{"id":"team-roster","name":"Renamed Team Roster","createdBySessionId":"local_maker"}]`
+	path := filepath.Join(dir, "local-agent-mode-sessions", "uuid-a", "uuid-b", "artifacts.json")
+	if err := os.WriteFile(path, []byte(renamed), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if text := c.SessionText(context.Background(), "local_maker"); !strings.Contains(text, `"Renamed Team Roster"`) {
+		t.Errorf("a changed artifacts.json should be re-read, got %q", text)
+	}
+}

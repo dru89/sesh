@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
@@ -337,6 +338,13 @@ func transcriptTextFromProjects(claudeDir, sessionID string) string {
 // ClaudeDesktop, and ClaudeCowork providers, which all write/read the same
 // transcript line shape: {"message": {"role": ..., "content": ...}}.
 func extractConversationText(path string) string {
+	return conversationText(jsonlDecode[transcriptRecord](jsonlLines(path)))
+}
+
+// conversationText renders a stream of transcript records as conversation
+// text. Taking the stream rather than a path lets a caller observe the same
+// records in the one pass over the file.
+func conversationText(records iter.Seq[transcriptRecord]) string {
 	// Claude streams assistant messages as multiple JSONL lines with the same
 	// message ID, each with progressively more content. We keep the longest
 	// text for each message ID to get the final version.
@@ -349,7 +357,7 @@ func extractConversationText(path string) string {
 	var order []string // unique message keys in order
 	seq := 0
 
-	for raw := range jsonlDecode[transcriptRecord](jsonlLines(path)) {
+	for raw := range records {
 		role := raw.Message.Role
 		if role != "user" && role != "assistant" {
 			continue

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,17 @@ type ClaudeCowork struct {
 	baseDir           string
 	resumeCommand     string // override for resume command template
 	collapseScheduled bool   // fold repeat runs of a scheduled task into one
+
+	artifactsMu    sync.Mutex
+	artifactsCache map[string]cachedArtifacts // keyed by session directory
+}
+
+// cachedArtifacts is one parsed artifacts.json, kept while the file's size
+// and modification time are unchanged.
+type cachedArtifacts struct {
+	size      int64
+	modTime   time.Time
+	artifacts []coworkArtifact
 }
 
 // ClaudeCoworkOption configures the ClaudeCowork provider.
@@ -142,7 +154,7 @@ func (c *ClaudeCowork) ListSessions(ctx context.Context) ([]Session, error) {
 	owned := make(map[string][]coworkArtifact)
 	artifactFiles, _ := filepath.Glob(filepath.Join(root, "*", "*", "artifacts.json"))
 	for _, f := range artifactFiles {
-		for _, a := range readArtifacts(filepath.Dir(f)) {
+		for _, a := range c.artifacts(filepath.Dir(f)) {
 			owned[a.CreatedBySessionID] = append(owned[a.CreatedBySessionID], a)
 			if a.LastModifiedBySessionID != a.CreatedBySessionID {
 				owned[a.LastModifiedBySessionID] = append(owned[a.LastModifiedBySessionID], a)
@@ -533,17 +545,29 @@ func (c *ClaudeCowork) SessionText(ctx context.Context, sessionID string) string
 		_ = json.Unmarshal(data, &meta)
 	}
 	sandboxDir := resolveSandboxDir(metaPath, meta.Cwd)
-	text, transcript := coworkConversation(sandboxDir, meta.CLISessionID)
-	artifacts := readArtifacts(filepath.Dir(metaPath))
-	return text + artifactSection(sessionID, artifacts, transcript)
+	text, usedIDs := coworkConversation(sandboxDir, meta.CLISessionID)
+
+	refs := sessionArtifacts(sessionID, c.artifacts(filepath.Dir(metaPath)), usedIDs)
+	if len(refs) == 0 {
+		return text
+	}
+	lines := make([]string, len(refs))
+	for i, r := range refs {
+		lines[i] = fmt.Sprintf("- %s artifact %q", r.Role, r.Name)
+		if r.Description != "" {
+			lines[i] += ": " + r.Description
+		}
+	}
+	return text + "\n\nArtifacts:\n" + strings.Join(lines, "\n")
 }
 
-// coworkConversation returns a session's conversation text and the file it
-// came from. It prefers the transcript named after the session's cliSessionId
-// (the authoritative one, since a sandbox can hold several transcripts), then
-// any other nested Claude Code transcript, then audit.jsonl: all the same
-// JSONL shape, parsed by the shared extractConversationText helper.
-func coworkConversation(sandboxDir, cliID string) (text, path string) {
+// coworkConversation returns a session's conversation text and the IDs of the
+// artifacts it passed to a Cowork artifact tool, from one read of the
+// transcript. It prefers the transcript named after the session's
+// cliSessionId (the authoritative one, since a sandbox can hold several
+// transcripts), then any other nested Claude Code transcript, then
+// audit.jsonl: all the same JSONL shape.
+func coworkConversation(sandboxDir, cliID string) (string, map[string]bool) {
 	projects := filepath.Join(sandboxDir, ".claude", "projects")
 	var candidates []string
 	if cliID != "" {
@@ -551,98 +575,108 @@ func coworkConversation(sandboxDir, cliID string) (text, path string) {
 	}
 	nested, _ := filepath.Glob(filepath.Join(projects, "*", "*.jsonl"))
 	candidates = append(candidates, nested...)
+	candidates = append(candidates, filepath.Join(sandboxDir, "audit.jsonl"))
+
 	for _, p := range candidates {
-		if t := extractConversationText(p); t != "" {
-			return t, p
+		used := make(map[string]bool)
+		records := tapArtifactToolIDs(jsonlDecode[transcriptRecord](jsonlLines(p)), used)
+		if text := conversationText(records); text != "" {
+			return text, used
 		}
 	}
-	p := filepath.Join(sandboxDir, "audit.jsonl")
-	return extractConversationText(p), p
+	return "", nil
 }
 
-// readArtifacts returns the artifacts listed in dir's artifacts.json, or nil
-// when the file is missing or malformed.
-func readArtifacts(dir string) []coworkArtifact {
-	data, err := os.ReadFile(filepath.Join(dir, "artifacts.json"))
+// tapArtifactToolIDs passes records through unchanged, adding to used the ID
+// of every artifact a record passes to a Cowork artifact tool
+// (mcp__cowork__create_artifact, update_artifact and so on).
+func tapArtifactToolIDs(records iter.Seq[transcriptRecord], used map[string]bool) iter.Seq[transcriptRecord] {
+	return func(yield func(transcriptRecord) bool) {
+		for rec := range records {
+			if bytes.Contains(rec.Message.Content, []byte(`"mcp__cowork__`)) {
+				var blocks []struct {
+					Type  string `json:"type"`
+					Name  string `json:"name"`
+					Input struct {
+						ID string `json:"id"`
+					} `json:"input"`
+				}
+				if json.Unmarshal(rec.Message.Content, &blocks) == nil {
+					for _, b := range blocks {
+						if b.Type == "tool_use" && strings.HasPrefix(b.Name, "mcp__cowork__") &&
+							strings.HasSuffix(b.Name, "_artifact") && b.Input.ID != "" {
+							used[b.Input.ID] = true
+						}
+					}
+				}
+			}
+			if !yield(rec) {
+				return
+			}
+		}
+	}
+}
+
+// artifacts returns the artifacts listed in dir's artifacts.json, or nil when
+// the file is missing or malformed. The parse is cached until the file
+// changes, since indexing asks once per session in the same directory.
+func (c *ClaudeCowork) artifacts(dir string) []coworkArtifact {
+	path := filepath.Join(dir, "artifacts.json")
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil
 	}
-	var artifacts []coworkArtifact
-	if json.Unmarshal(data, &artifacts) != nil {
-		return nil
+
+	c.artifactsMu.Lock()
+	defer c.artifactsMu.Unlock()
+	if cached, ok := c.artifactsCache[dir]; ok &&
+		cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		return cached.artifacts
 	}
+
+	var artifacts []coworkArtifact
+	if data, err := os.ReadFile(path); err == nil {
+		if json.Unmarshal(data, &artifacts) != nil {
+			artifacts = nil
+		}
+	}
+	if c.artifactsCache == nil {
+		c.artifactsCache = make(map[string]cachedArtifacts)
+	}
+	c.artifactsCache[dir] = cachedArtifacts{info.Size(), info.ModTime(), artifacts}
 	return artifacts
 }
 
-// artifactSection lists the artifacts tied to a session: those it created or
-// last updated, per artifacts.json, and those its transcript used through a
-// Cowork artifact tool. Returns "" when the session has none.
-func artifactSection(sessionID string, artifacts []coworkArtifact, transcript string) string {
-	var used map[string]bool
-	var lines []string
-	for _, a := range artifacts {
-		var role string
-		switch sessionID {
-		case a.CreatedBySessionID:
-			role = "Created"
-		case a.LastModifiedBySessionID:
-			role = "Updated"
-		default:
-			if used == nil {
-				used = artifactToolIDs(transcript)
-			}
-			if !used[a.ID] {
-				continue
-			}
-			role = "Used"
-		}
-		line := fmt.Sprintf("- %s artifact %q", role, a.Name)
-		if a.Description != "" {
-			line += ": " + a.Description
-		}
-		lines = append(lines, line)
-	}
-	if len(lines) == 0 {
-		return ""
-	}
-	return "\n\nArtifacts:\n" + strings.Join(lines, "\n")
+// artifactRole is how a session relates to an artifact.
+type artifactRole string
+
+const (
+	artifactCreated artifactRole = "Created"
+	artifactUpdated artifactRole = "Updated" // last change, by a later session
+	artifactUsed    artifactRole = "Used"    // passed to a Cowork artifact tool
+)
+
+// sessionArtifact is an artifact tied to one session, with the session's role.
+type sessionArtifact struct {
+	coworkArtifact
+	Role artifactRole
 }
 
-// artifactToolIDs returns the IDs of the artifacts a transcript passed to a
-// Cowork artifact tool (mcp__cowork__create_artifact, update_artifact and so
-// on).
-func artifactToolIDs(path string) map[string]bool {
-	ids := make(map[string]bool)
-	for line := range jsonlLines(path) {
-		if !bytes.Contains(line, []byte(`"mcp__cowork__`)) {
-			continue
-		}
-		var e struct {
-			Message struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &e) != nil {
-			continue
-		}
-		var blocks []struct {
-			Type  string `json:"type"`
-			Name  string `json:"name"`
-			Input struct {
-				ID string `json:"id"`
-			} `json:"input"`
-		}
-		if json.Unmarshal(e.Message.Content, &blocks) != nil {
-			continue
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_use" && strings.HasPrefix(b.Name, "mcp__cowork__") &&
-				strings.HasSuffix(b.Name, "_artifact") && b.Input.ID != "" {
-				ids[b.Input.ID] = true
-			}
+// sessionArtifacts returns the artifacts tied to a session: those it created
+// or last updated, per artifacts.json, and those in usedIDs.
+func sessionArtifacts(sessionID string, artifacts []coworkArtifact, usedIDs map[string]bool) []sessionArtifact {
+	var refs []sessionArtifact
+	for _, a := range artifacts {
+		switch {
+		case a.CreatedBySessionID == sessionID:
+			refs = append(refs, sessionArtifact{a, artifactCreated})
+		case a.LastModifiedBySessionID == sessionID:
+			refs = append(refs, sessionArtifact{a, artifactUpdated})
+		case usedIDs[a.ID]:
+			refs = append(refs, sessionArtifact{a, artifactUsed})
 		}
 	}
-	return ids
+	return refs
 }
 
 var _ Provider = (*ClaudeCowork)(nil)
