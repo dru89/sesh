@@ -1249,3 +1249,145 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+// writeShortSandboxCoworkSession writes a session in the newer layout: the
+// sandbox is a short-ID directory beside the metadata, named only by the
+// metadata's cwd (<sandbox>/outputs), with no local_<uuid>/ directory.
+func writeShortSandboxCoworkSession(t *testing.T, cwd func(sessionsRoot string) string) (baseDir, sessionID string) {
+	t.Helper()
+	baseDir = t.TempDir()
+	sessionID = "local_2233818f-c743-47b7-acf6-399c05752851"
+	cliSessionID := "9f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+	sessionsRoot := filepath.Join(baseDir, "local-agent-mode-sessions", "uuid-a", "uuid-b")
+	projectDir := filepath.Join(sessionsRoot, "2233818f", ".claude", "projects", "session")
+	if err := os.MkdirAll(projectDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	metaBytes, err := json.Marshal(map[string]any{
+		"sessionId":      sessionID,
+		"cliSessionId":   cliSessionID,
+		"title":          "Short sandbox session",
+		"cwd":            cwd(sessionsRoot),
+		"createdAt":      now,
+		"lastActivityAt": now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionsRoot, sessionID+".json"), metaBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	transcript := `{"type":"user","message":{"role":"user","content":"where is the page?"},"uuid":"u1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Teal Walrus Short Sandbox"}]},"uuid":"a1"}
+`
+	if err := os.WriteFile(filepath.Join(projectDir, cliSessionID+".jsonl"), []byte(transcript), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return baseDir, sessionID
+}
+
+func TestClaudeCoworkSessionTextShortSandbox(t *testing.T) {
+	baseDir, sessionID := writeShortSandboxCoworkSession(t, func(root string) string {
+		return filepath.Join(root, "2233818f", "outputs")
+	})
+	text := (&ClaudeCowork{baseDir: baseDir}).SessionText(context.Background(), sessionID)
+	if !strings.Contains(text, "Teal Walrus Short Sandbox") {
+		t.Errorf("SessionText should read the short-ID sandbox named by cwd, got %q", text)
+	}
+}
+
+func TestClaudeCoworkIgnoresCwdOutsideSessionDir(t *testing.T) {
+	// A VM session records a VM path as its cwd; it must not be followed.
+	baseDir, sessionID := writeShortSandboxCoworkSession(t, func(string) string {
+		return "/sessions/lucid-wizardly-hawking"
+	})
+	text := (&ClaudeCowork{baseDir: baseDir}).SessionText(context.Background(), sessionID)
+	if text != "" {
+		t.Errorf("SessionText followed a cwd outside the session directory: %q", text)
+	}
+}
+
+// setupCoworkArtifacts writes three sessions that share one artifact: maker
+// created it, editor last updated it, and viewer passed it to a Cowork artifact
+// tool. bystander never touched it. Returns the base dir.
+func setupCoworkArtifacts(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	sessionsRoot := filepath.Join(dir, "local-agent-mode-sessions", "uuid-a", "uuid-b")
+	if err := os.MkdirAll(sessionsRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	toolUse := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"mcp__cowork__update_artifact","input":{"id":"team-roster"}}]}}`
+	for i, id := range []string{"local_maker", "local_editor", "local_viewer", "local_bystander"} {
+		writeCoworkScheduledMeta(t, sessionsRoot, id, "", now-int64(i))
+		proj := filepath.Join(sessionsRoot, id, ".claude", "projects", "proj")
+		if err := os.MkdirAll(proj, 0755); err != nil {
+			t.Fatal(err)
+		}
+		lines := `{"type":"user","message":{"role":"user","content":"hello from ` + id + `"}}` + "\n"
+		if id == "local_viewer" {
+			lines += toolUse + "\n"
+		}
+		if err := os.WriteFile(filepath.Join(proj, "transcript.jsonl"), []byte(lines), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	artifacts := `[{"id":"team-roster","name":"Team Roster","description":"Plum Heron directory",` +
+		`"createdBySessionId":"local_maker","lastModifiedBySessionId":"local_editor"}]`
+	if err := os.WriteFile(filepath.Join(sessionsRoot, "artifacts.json"), []byte(artifacts), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestClaudeCoworkSessionTextListsArtifacts(t *testing.T) {
+	c := &ClaudeCowork{baseDir: setupCoworkArtifacts(t)}
+	tests := []struct {
+		sessionID string
+		want      string
+	}{
+		{"local_maker", `- Created artifact "Team Roster": Plum Heron directory`},
+		{"local_editor", `- Updated artifact "Team Roster": Plum Heron directory`},
+		{"local_viewer", `- Used artifact "Team Roster": Plum Heron directory`},
+	}
+	for _, tt := range tests {
+		text := c.SessionText(context.Background(), tt.sessionID)
+		if !strings.Contains(text, "hello from "+tt.sessionID) || !strings.Contains(text, tt.want) {
+			t.Errorf("SessionText(%s) = %q, want conversation plus %q", tt.sessionID, text, tt.want)
+		}
+	}
+	if text := c.SessionText(context.Background(), "local_bystander"); strings.Contains(text, "Artifacts:") {
+		t.Errorf("SessionText(local_bystander) should list no artifacts, got %q", text)
+	}
+}
+
+func TestClaudeCoworkSearchTextIncludesOwnedArtifacts(t *testing.T) {
+	sessions, err := (&ClaudeCowork{baseDir: setupCoworkArtifacts(t)}).ListSessions(context.Background())
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	for _, s := range sessions {
+		owns := s.ID == "local_maker" || s.ID == "local_editor"
+		if got := strings.Contains(s.SearchText, "Plum Heron directory"); got != owns {
+			t.Errorf("%s: SearchText contains artifact = %v, want %v", s.ID, got, owns)
+		}
+	}
+}
+
+func TestClaudeCoworkArtifactCacheSeesChanges(t *testing.T) {
+	dir := setupCoworkArtifacts(t)
+	c := &ClaudeCowork{baseDir: dir}
+	if text := c.SessionText(context.Background(), "local_maker"); !strings.Contains(text, `"Team Roster"`) {
+		t.Fatalf("first read should list the artifact, got %q", text)
+	}
+	renamed := `[{"id":"team-roster","name":"Renamed Team Roster","createdBySessionId":"local_maker"}]`
+	path := filepath.Join(dir, "local-agent-mode-sessions", "uuid-a", "uuid-b", "artifacts.json")
+	if err := os.WriteFile(path, []byte(renamed), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if text := c.SessionText(context.Background(), "local_maker"); !strings.Contains(text, `"Renamed Team Roster"`) {
+		t.Errorf("a changed artifacts.json should be re-read, got %q", text)
+	}
+}
